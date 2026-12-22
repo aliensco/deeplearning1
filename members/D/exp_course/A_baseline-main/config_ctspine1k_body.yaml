@@ -1,0 +1,21 @@
+# 成员 D（提高题 2）第二个口径：金标改成椎体口径（R=6mm 开运算近似），其余与 config_ctspine1k.yaml 完全相同。
+# 路径都相对本文件（A_baseline-main/）。换实验请改 output_dir，train.py 不允许覆盖已有 last.pt。
+seed: 8971
+device: auto
+num_threads: 2
+data_dir: ../ctspine1k/dataset/gnn_input_body
+output_dir: ../ctspine1k/runs/gnn_ctspine1k_body
+train:
+  epochs: 10
+  batch_size: 1
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  grad_clip: 1.0
+model:
+  num_layers: 2
+  spline_order: 1
+  order_loss_weight: 1.0
+  use_slcl_loss: false
+  graph_distance: 1.8
+  # 视觉特征仍是检测器给的 256 维，与基线一致。
+

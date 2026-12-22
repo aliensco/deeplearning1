@@ -1,0 +1,8 @@
+dataset_dir: ../dataset/ct_gnn
+weights: ../../detector-tools/weights/yolov8l_reference.pt
+output_cache: outputs/yolo_cache_ctspine1k.json.gz
+device: '0'
+imgsz: 640
+conf: 0.05
+iou: 0.8
+agnostic_nms: true

@@ -1,0 +1,40 @@
+{
+  "config": {
+    "seed": 8971,
+    "device": "auto",
+    "num_threads": 2,
+    "data_dir": "ctspine1k/dataset/gnn_input_body",
+    "output_dir": "ctspine1k/runs/gnn_ctspine1k_body",
+    "train": {
+      "epochs": 10,
+      "batch_size": 1,
+      "learning_rate": 0.001,
+      "weight_decay": 0.0001,
+      "grad_clip": 1.0
+    },
+    "model": {
+      "num_layers": 2,
+      "spline_order": 1,
+      "order_loss_weight": 1.0,
+      "use_slcl_loss": false,
+      "graph_distance": 1.8
+    }
+  },
+  "device": "cuda:0",
+  "torch": "2.9.1+cu128",
+  "parameters": 4164284,
+  "train_cases": 80,
+  "seconds": 661.2008332999976,
+  "checkpoint_sha256": "a620c5b2c31e15c0f316734853d0b4da4bc53ef4e65c9bb77494d126ccb55f5b",
+  "source_sha256": {
+    "data_loader.py": "d4ee671903dcd3f2d3e330f2545ee2e1c061b6cf2a2fac31e81dba9a578c5ee7",
+    "evaluate.py": "ea697ac891590569ce1fa58dd594aaa94e7065d99a517a12e4bf84bcf03dc8d0",
+    "math_utils.py": "a20d8fa21b040bd0ef98cf2e14f8db6d81b8ce13b3ffc1fcc74437dc4d5fb507",
+    "model.py": "087bdabd4787748808ac93c9dfbde1d06844590139724a0de2cd926da78bf2e0",
+    "plot_results.py": "4fc51821e46029bc75d767b9f9edbc3098c8e27e9868a251d53af6bc18976dbd",
+    "predict.py": "276a259bc65c9b70b1b0acb6fb5072266f457a6c3ee732bd5316df5a1959a523",
+    "prepare_data.py": "a069936e3b6125d7fee5cc85eac70d53c3fdc595c395cc35171eaa7798ad6595",
+    "runtime.py": "77973d32c1cd7821fe5a1df2f09d1af671e264cb067d9212706d064979993e90",
+    "train.py": "149a8f3bb6e607974a931350e7c0dd4860a3e1126d680b3d8b6a0cc201617cb7"
+  }
+}
