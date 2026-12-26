@@ -1,28 +1,14 @@
-"""导出候选的启动器：把批大小限住，并绕开 CPU 版 torchvision 的 NMS。
+"""导出课程冻结检测器候选；分片只筛选文件，不改写划分清单。
 
-两处需要这一层（都不改动课程包源码）：
-
-1. **批大小**：`detector-tools/model_zoo/YOLOV8/data/loaders.py` 里
-   `LoadMedicalImages.__init__` 把 `self.bs = min(len(self.im0), 32)` 写死了，
-   于是一次性把同尺寸的 32 张切片塞进网络。YOLOv8l@640 在 8GB 卡上走几层就
-   `CUDA out of memory`。推理逐图独立，批大小只影响显存峰值和吞吐，
-   所以这里把 `bs` 夹到 `--batch`（默认 8）。
-
-2. **NMS 算子**：本机装的是 `torchvision 0.24.1+cpu`（torch 是 2.9.1+cu128），
-   没有编译 CUDA 版的 `torchvision::nms`，后处理一调就
-   `NotImplementedError: ... 'torchvision::nms' ... CUDA`。NMS 只作用在几十个框上，
-   放 CPU 算与放 GPU 算结果同构、耗时可以忽略，所以这里给 `nms` 加一个
-   「CUDA 输入就搬到 CPU 算、再把索引搬回去」的兜底。
-   根治办法是装 `torchvision==0.24.1+cu128`（约几 MB，`--no-deps` 即可），
-   但那要改你的 conda 环境，没经你同意我不动。
-
-用法（工作目录无所谓，脚本会自己把 detector-tools 放进 sys.path）：
-    python export_candidates.py --config ../detector_cfg/ctspine1k_detector.yaml --limit 2
-    python export_candidates.py --config ../detector_cfg/ctspine1k_detector.yaml
+命令行相对路径相对启动目录，配置内部路径相对配置文件。
+--dry-run 检查病例与路径，不加载检测器。已有缓存禁止覆盖。
 """
 from __future__ import annotations
 
 import argparse
+import gzip
+import hashlib
+import json
 import os
 import sys
 from pathlib import Path
@@ -31,122 +17,168 @@ import yaml
 
 REPO_DIR = Path(__file__).resolve().parents[2]
 DETECTOR_DIR = REPO_DIR / "detector-tools"
+DEFAULT_OUTPUT = REPO_DIR / "ctspine1k/outputs/yolo_cache_ctspine1k.json.gz"
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--config", help="检测器配置（yaml）；--merge 模式下不需要")
-    ap.add_argument("--split", default="all", choices=["train", "public", "all"])
-    ap.add_argument("--limit", type=int, default=0, help="只跑前 N 例，用于试跑")
-    ap.add_argument("--output", default=None, help="覆盖配置里的 output_cache")
-    ap.add_argument("--batch", type=int, default=8, help="每次送进网络的切片数上限")
-    ap.add_argument("--shard", default=None, metavar="K/N",
-                    help="只跑第 K 片（1..N），用于控制单进程的内存峰值；跑完用 --merge 合并")
-    ap.add_argument("--only", default=None,
-                    help="只跑指定病例（逗号分隔），一例一进程时用，把内存峰值压到单例")
-    ap.add_argument("--merge", nargs="+", default=None, metavar="CACHE",
-                    help="把若干分片缓存合并成 --output 指定的一个文件，不跑推理")
-    args = ap.parse_args()
+def build_plan(config: Path, split: str, only: str | None = None,
+               shard: str | None = None, limit: int = 0) -> tuple[dict, list[Path]]:
+    """从固定清单派生本次文件列表；只读，不借用 train.txt 保存子集。"""
+    config = config.resolve()
+    cfg = yaml.safe_load(config.read_text(encoding="utf-8"))
+    for key in ("dataset_dir", "weights", "output_cache"):
+        cfg[key] = str((config.parent / cfg[key]).resolve())
+    if not Path(cfg["weights"]).is_file():
+        raise FileNotFoundError(cfg["weights"])
+    groups = ["train", "public"] if split == "all" else [split]
+    names = []
+    for group in groups:
+        source = Path(cfg["dataset_dir"]) / "splits" / f"{group}.txt"
+        values = [line.strip() for line in source.read_text(encoding="utf-8").splitlines()
+                  if line.strip()]
+        names.extend(n if n.endswith(".nii.gz") else f"{n}.nii.gz" for n in values)
+    if len(names) != len(set(names)):
+        raise ValueError("病例清单有重复或 train/public 重叠")
+    if only:
+        wanted = {n.strip() if n.strip().endswith(".nii.gz") else f"{n.strip()}.nii.gz"
+                  for n in only.split(",") if n.strip()}
+        missing = wanted - set(names)
+        if missing:
+            raise ValueError(f"所选集合中找不到病例：{sorted(missing)}")
+        names = [n for n in names if n in wanted]
+    if shard:
+        try:
+            k, total = map(int, shard.split("/"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("--shard 应为 K/N，例如 1/4") from exc
+        if not 1 <= k <= total:
+            raise ValueError("分片必须满足 1 <= K <= N")
+        names = names[k - 1::total]
+    if limit < 0:
+        raise ValueError("--limit 不能为负")
+    if limit:
+        names = names[:limit]
+    if not names:
+        raise ValueError("本次选择没有病例")
+    files = [Path(cfg["dataset_dir"]) / "images" / n for n in names]
+    for path in files:
+        if not path.is_file():
+            raise FileNotFoundError(path)
+    return cfg, files
 
-    if not args.merge and not args.config:
-        ap.error("要么给 --config 跑推理，要么给 --merge 合并分片")
 
-    if args.merge:
-        import gzip
-        import json
-        merged: dict = {}
-        for p in args.merge:
-            part = json.loads(gzip.decompress(Path(p).read_bytes()))
-            overlap = set(merged) & set(part)
-            if overlap:
-                raise ValueError(f"分片重叠 {len(overlap)} 例，例如 {list(overlap)[:2]}")
-            merged.update(part)
-        out = Path(args.output or (DETECTOR_DIR / "outputs" / "yolo_cache_ctspine1k.json.gz"))
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_bytes(gzip.compress(json.dumps(merged, separators=(",", ":")).encode(), mtime=0))
-        print(f"MERGED {len(merged)} 例 → {out}")
-        return
+def write_cache(path: Path, value: dict) -> None:
+    """排他创建，防止误覆盖已报告实验的缓存。"""
+    payload = json.dumps(value, separators=(",", ":")).encode()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("xb") as handle:
+        handle.write(gzip.compress(payload, mtime=0) if path.suffix == ".gz" else payload)
 
-    # 缓解显存碎片：小卡上反复申请/释放不同尺寸的激活很常见
+
+def run_detector(cfg: dict, files: list[Path], batch: int) -> dict:
+    """复用课程模型和推理参数；批次限制、NMS 设备调整仅在当前进程有效。"""
+    os.environ.setdefault("YOLO_CONFIG_DIR", str(DETECTOR_DIR / "outputs/settings"))
     os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
     sys.path.insert(0, str(DETECTOR_DIR))
-    os.chdir(DETECTOR_DIR)          # export_yolo 里用的是相对 import
-
     import torchvision
+    from model_zoo.YOLOV8.data import loaders
+    from model_zoo.YOLOV8 import BaseModel
 
     original_nms = torchvision.ops.nms
-
-    def nms_with_cpu_fallback(boxes, scores, iou_threshold):
-        """CPU 版 torchvision 没有 CUDA 核：搬到 CPU 算，再把索引搬回原设备。"""
-        if boxes.is_cuda or scores.is_cuda:
-            idx = original_nms(boxes.detach().cpu(), scores.detach().cpu(), iou_threshold)
-            return idx.to(boxes.device)
-        return original_nms(boxes, scores, iou_threshold)
-
-    torchvision.ops.nms = nms_with_cpu_fallback
-
-    from model_zoo.YOLOV8.data import loaders
-
     original_init = loaders.LoadMedicalImages.__init__
+
+    def cpu_nms(boxes, scores, threshold):
+        if boxes.is_cuda or scores.is_cuda:
+            return original_nms(boxes.detach().cpu(), scores.detach().cpu(), threshold).to(boxes.device)
+        return original_nms(boxes, scores, threshold)
 
     def capped_init(self, im0, imgsz=640):
         original_init(self, im0, imgsz)
-        self.bs = max(1, min(self.bs, args.batch))
+        self.bs = max(1, min(self.bs, batch))
 
+    torchvision.ops.nms = cpu_nms
     loaders.LoadMedicalImages.__init__ = capped_init
-
-    import export_yolo
-
-    argv = ["export_yolo.py", "--config", str(Path(args.config).resolve()),
-            "--split", args.split]
-    if args.limit:
-        argv += ["--limit", str(args.limit)]
-    if args.output:
-        argv += ["--output", str(Path(args.output).resolve())]
-
-    # 分片/单例：export_yolo 只认 <dataset_dir>/{train,public}.txt，这里临时把清单换成交错
-    # 切片的子集（全塞进 train.txt，public.txt 留空）。两处防崩设计：
-    #   ① 开跑前先从 splits 重建全量清单——上次如果被强杀（finally 没跑到）留下残缺清单，
-    #      这一步会自愈，不会一路「只找到 0/N 个病例」；
-    #   ② finally 恢复的是「从 splits 重建的全量清单」，不是崩溃现场的快照。
-    list_restore = None
-    if args.only or args.shard:
-        from make_detector_lists import write_list
-
-        k, n = (int(v) for v in args.shard.split("/")) if args.shard else (1, 1)
-        cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
-        data_dir = (Path(args.config).resolve().parent / cfg["dataset_dir"]).resolve()
-        train_txt, public_txt = data_dir / "train.txt", data_dir / "public.txt"
-        full = {}
-        for split in ("train", "public"):
-            write_list(data_dir / "splits" / f"{split}.txt", data_dir / f"{split}.txt",
-                       data_dir / "images")
-            full[split] = (data_dir / f"{split}.txt").read_text("utf-8")
-        names = full["train"].split() + full["public"].split()
-        if args.only:
-            want = {f"{c.strip()}.nii.gz" if not c.strip().endswith(".nii.gz") else c.strip()
-                    for c in args.only.split(",") if c.strip()}
-            chunk = [ln for ln in names if ln in want]
-            if len(chunk) != len(want):
-                raise ValueError(f"清单里只找到 {len(chunk)}/{len(want)} 个病例，检查名字对不对")
-        else:
-            chunk = names[k - 1::n]
-        list_restore = (train_txt, public_txt, full["train"], full["public"])
-        train_txt.write_text("\n".join(chunk) + "\n", encoding="utf-8")
-        public_txt.write_text("", encoding="utf-8")
-        print(f"{'单例' if args.only else f'分片 {k}/{n}'}：{len(chunk)} 例")
-
     try:
-        sys.argv = argv
-        export_yolo.main()
+        model = BaseModel(cfg["weights"], task="pose")
+        output = {}
+        for path in files:
+            result = model.predict(source=[str(path)], stream=True, device=cfg["device"],
+                                   imgsz=cfg["imgsz"], conf=cfg["conf"], iou=cfg["iou"],
+                                   agnostic_nms=cfg["agnostic_nms"], augment=False,
+                                   save=False, verbose=False)
+            if not isinstance(result, dict):
+                raise TypeError("课程检测器未返回病例字典")
+            for name, case in result.items():
+                name = name.removesuffix(".nii.gz")
+                if name in output:
+                    raise ValueError(f"检测器重复返回病例：{name}")
+                for records in case["detect_data"].values():
+                    for record in records:
+                        if len(record["semantic_feature"]) != 256 or len(record["class_logits"]) != 28:
+                            raise ValueError(f"{name} 候选特征维数不符合课程接口")
+                output[name] = case
+            print("EXPORTED", path.name, flush=True)
+        if set(output) != {p.name.removesuffix(".nii.gz") for p in files}:
+            raise ValueError("导出病例集合与计划不一致")
+        return output
     finally:
-        if list_restore:
-            train_txt, public_txt, train_body, public_body = list_restore
-            train_txt.write_text(train_body, encoding="utf-8")
-            public_txt.write_text(public_body, encoding="utf-8")
+        torchvision.ops.nms = original_nms
+        loaders.LoadMedicalImages.__init__ = original_init
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--split", choices=["train", "public", "all"], default="all")
+    parser.add_argument("--only")
+    parser.add_argument("--shard")
+    parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--batch", type=int, default=8)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--merge", nargs="+", type=Path)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    if args.batch < 1:
+        parser.error("--batch 必须为正整数")
+    if args.merge:
+        if args.config or args.only or args.shard or args.limit or args.dry_run:
+            parser.error("--merge 不能与病例选择或 --dry-run 同用")
+        output = args.output.resolve() if args.output else DEFAULT_OUTPUT
+        if output.exists():
+            raise FileExistsError(f"请换新输出路径：{output}")
+        merged = {}
+        for path in args.merge:
+            payload = path.read_bytes()
+            part = json.loads(gzip.decompress(payload) if path.suffix == ".gz" else payload)
+            overlap = set(merged) & set(part)
+            if overlap:
+                raise ValueError(f"分片有重复病例：{sorted(overlap)}")
+            merged.update(part)
+        write_cache(output, merged)
+        print(f"MERGED {len(merged)} 例 -> {output}")
+        return
+    if args.config is None:
+        parser.error("导出需要 --config；合并需要 --merge")
+    config = args.config.resolve()
+    cfg, files = build_plan(config, args.split, args.only, args.shard, args.limit)
+    output = args.output.resolve() if args.output else Path(cfg["output_cache"])
+    plan = {"config": str(config), "output": str(output), "batch": args.batch,
+            "cases": [p.name for p in files], "output_already_exists": output.exists()}
+    if args.dry_run:
+        print(json.dumps(plan, ensure_ascii=False, indent=2))
+        return
+    if output.exists():
+        raise FileExistsError(f"已有缓存不能覆盖，请使用 --output 指定新路径：{output}")
+    result = run_detector(cfg, files, args.batch)
+    write_cache(output, result)
+    provenance = {"plan": plan, "effective_detector_config": cfg,
+                  "config_sha256": hashlib.sha256(config.read_bytes()).hexdigest(),
+                  "weights_sha256": hashlib.sha256(Path(cfg["weights"]).read_bytes()).hexdigest(),
+                  "cache_sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
+                  "nms_note": "CUDA 输入使用 CPU NMS；同分框的 CPU/GPU 选择可能不同"}
+    output.with_name(output.name + ".provenance.json").write_text(
+        json.dumps(provenance, ensure_ascii=False, indent=2), encoding="utf-8")
+    print("SAVED", len(result), output)
 
 
 if __name__ == "__main__":
     main()
-

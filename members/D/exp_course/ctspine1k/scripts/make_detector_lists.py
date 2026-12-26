@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 
 import yaml
@@ -27,7 +28,7 @@ CFG_DIR = REPO_DIR / "ctspine1k" / "detector_cfg"
 # 只把 dataset 指到新数据——「同一系统换数据」的对照才成立
 DETECTOR_ARGS = {
     "weights": "../../detector-tools/weights/yolov8l_reference.pt",
-    "output_cache": "outputs/yolo_cache_ctspine1k.json.gz",
+    "output_cache": "../outputs/yolo_cache_ctspine1k.json.gz",
     "device": "0",
     "imgsz": 640,
     "conf": 0.05,
@@ -42,7 +43,12 @@ def write_list(split_txt: Path, out_txt: Path, images: Path) -> int:
     missing = [n for n in names if not (images / f"{n}.nii.gz").is_file()]
     if missing:
         raise FileNotFoundError(f"{len(missing)} 个病例找不到影像，例如 {missing[:3]}")
-    out_txt.write_text("\n".join(f"{n}.nii.gz" for n in names) + "\n", encoding="utf-8")
+    text = "\n".join(f"{n}.nii.gz" for n in names) + "\n"
+    if out_txt.exists():
+        if out_txt.read_text(encoding="utf-8").splitlines() != text.splitlines():
+            raise FileExistsError(f"检测清单与固定划分不同，拒绝覆盖：{out_txt}")
+    else:
+        out_txt.write_text(text, encoding="utf-8")
     return len(names)
 
 
@@ -64,10 +70,16 @@ def main() -> None:
 
     # dataset_dir 由 export_yolo 相对「配置文件所在目录」解析，所以这里写相对路径，
     # 整个仓库搬盘/换机器都不用改
-    cfg = {"dataset_dir": "../dataset/ct_gnn", **DETECTOR_ARGS}
+    cfg = dict(DETECTOR_ARGS)
+    cfg["dataset_dir"] = os.path.relpath(data_dir.resolve(), args.cfg_dir.resolve()).replace("\\", "/")
+    cfg["weights"] = os.path.relpath(REPO_DIR / "detector-tools/weights/yolov8l_reference.pt", args.cfg_dir.resolve()).replace("\\", "/")
+    cfg["output_cache"] = os.path.relpath(REPO_DIR / "ctspine1k/outputs/yolo_cache_ctspine1k.json.gz", args.cfg_dir.resolve()).replace("\\", "/")
     args.cfg_dir.mkdir(parents=True, exist_ok=True)
     out = args.cfg_dir / "ctspine1k_detector.yaml"
-    out.write_text(yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    if out.exists() and yaml.safe_load(out.read_text(encoding="utf-8")) != cfg:
+        raise FileExistsError(f"已有检测配置不同，请指定新的 --cfg-dir：{out}")
+    if not out.exists():
+        out.write_text(yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
     print(f"配置 → {out}")
 
 

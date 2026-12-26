@@ -34,7 +34,7 @@ from pathlib import Path
 import numpy as np
 import SimpleITK as sitk
 
-# 课程 categories.json 的解剖顺序（不含 BG）。CTSpine1K 只有前 25 个。
+# 课程解剖顺序（不含 BG）；本子集实测仅有 1–24，对应 C1–L5。
 ORDER = (
     [f"C{i}" for i in range(1, 8)]
     + [f"T{i}" for i in range(1, 13)]
@@ -266,7 +266,7 @@ def slice_gold(lab2d: np.ndarray, id2cat: dict[int, str]) -> list[dict]:
         ys, xs = np.nonzero(lab2d == v)
         if len(xs) == 0:
             continue
-        # 小于 30 像素的碎片多半是掩膜噪点或伪影，丢掉
+        # 保留历史面积阈值以复现旧实验；未证明小于30像素的区域均为噪声。
         if len(xs) < 30:
             continue
         out.append({
@@ -287,6 +287,16 @@ def slice_gold(lab2d: np.ndarray, id2cat: dict[int, str]) -> list[dict]:
 # --------------------------------------------------------------------------- #
 # 单例处理
 # --------------------------------------------------------------------------- #
+def validate_geometry(image, label, name: str) -> None:
+    """尺寸相同还不够：必须确认掩膜与影像处于同一物理空间。"""
+    if image.GetSize() != label.GetSize():
+        raise ValueError(f"{name}: 影像与掩膜尺寸不一致")
+    for attribute in ("GetSpacing", "GetOrigin", "GetDirection"):
+        left, right = getattr(image, attribute)(), getattr(label, attribute)()
+        if not np.allclose(left, right, atol=1e-5, rtol=0):
+            raise ValueError(f"{name}: 影像与掩膜 {attribute} 不一致：{left} / {right}")
+
+
 def process_case(img_path: Path, lab_path: Path, out: Path, args) -> dict:
     # 0) 只读头信息：确认几何一致，并算出**全局** PIR 网格（此时不碰体数据）
     ri = sitk.ImageFileReader()
@@ -295,8 +305,13 @@ def process_case(img_path: Path, lab_path: Path, out: Path, args) -> dict:
     rl = sitk.ImageFileReader()
     rl.SetFileName(str(lab_path))
     rl.ReadImageInformation()
-    if ri.GetSize() != rl.GetSize():
-        raise ValueError(f"{img_path.name}: 影像与掩膜尺寸不一致 {ri.GetSize()} vs {rl.GetSize()}")
+    validate_geometry(ri, rl, img_path.name)
+    # 在开始计算前检查目标，避免先写影像、再发现标注文件已存在。
+    case = img_path.name[:-7] if img_path.name.endswith(".nii.gz") else img_path.stem
+    targets = [out / "images" / f"{case}.nii.gz",
+               out / "images" / "annots" / f"{case}.json"]
+    if any(path.exists() for path in targets):
+        raise FileExistsError(f"{case}: 已有转换产物，请指定新的 --out，不能覆盖旧实验")
     full_size, full_sp = ri.GetSize(), ri.GetSpacing()
     # 「左右」在源数据里是哪根轴：方向矩阵的列就是每根轴的世界方向，
     # 与右向量（AXES[2]）点积最大的那根就是左右轴。轴位 CT 一般是轴0。
@@ -307,7 +322,12 @@ def process_case(img_path: Path, lab_path: Path, out: Path, args) -> dict:
         raise ValueError(f"{img_path.name}: 左右轴落在源轴{lr_axis}，本脚本只支持轴0，请先检查方向")
     native_lr = float(full_sp[0])
     # 切片轴有效间距：默认 stride × 本例原始左右采样间距（课程包规则）；--lr-spacing 可覆盖
-    lr_sp = float(args.lr_spacing) if getattr(args, "lr_spacing", None) else STRIDE_LR * native_lr
+    stride = int(getattr(args, "stride", STRIDE_LR))
+    if stride < 1 or args.context < 0:
+        raise ValueError("stride 必须为正整数，context 不能为负")
+    lr_sp = float(args.lr_spacing) if getattr(args, "lr_spacing", None) else stride * native_lr
+    if not np.isfinite(lr_sp) or lr_sp <= 0:
+        raise ValueError("左右方向目标间距必须为有限正数")
     grid = pir_grid(full_size, full_sp, ri.GetDirection(), ri.GetOrigin(), lr_sp)
 
     # 1) 定位「左右方向用到了哪几层」。掩膜的类别号只到 24，按 uint8 读即够，
@@ -426,9 +446,11 @@ def process_case(img_path: Path, lab_path: Path, out: Path, args) -> dict:
             "maximum": hi,
             "output_minimum": 0.0,
             "output_maximum": 255.0,
-            "source": "full-pir-sagittal-volume-after-resampling",
+            "source": "resampled-label-selected-slab-before-final-crop",
         },
         "provenance": {
+            "cropping_uses_ground_truth": True,
+            "gold_derivation": "whole-mask slice boxes; area >=30 pixels; six convex-hull sample points",
             "source_image": repo_rel(img_path),
             "source_spacing": [float(v) for v in full_sp],
             "source_size": [int(v) for v in full_size],
@@ -444,6 +466,8 @@ def process_case(img_path: Path, lab_path: Path, out: Path, args) -> dict:
             "stride": int(getattr(args, "stride", STRIDE_LR)),
             "sample_kind": "equidistant-resample",
             "native_lr_spacing": round(native_lr, 4),
+            "requested_lr_spacing": lr_sp,
+            "source_lr_spacing_exact": native_lr,
             "effective_lr_spacing": round(float(spacing[2]), 4),
         },
         "gold_data": gold,
@@ -511,7 +535,8 @@ def self_test(args) -> None:
     assert set(cats) == {f"C{i}" for i in range(1, 8)} | {"T1"}, cats
     assert row["order_check"] == "ok", row["order_check"]
     assert abs(meta["image_spacing"][0] - 1.0) < 1e-6
-    # 合成用例层内是 1mm 各向同性，4×1mm=4mm；等间距重采样允许 20% 尾差\n    assert abs(row["spacing_lr"] - STRIDE_LR) < 0.8, row["spacing_lr"]
+    # 等间距网格对齐两端时存在尾差，但实际间距应接近请求值。
+    assert abs(row["spacing_lr"] - STRIDE_LR) < 0.8, row["spacing_lr"]
     for rows in meta["gold_data"].values():
         for r in rows:
             x1, y1, x2, y2 = r["bbox"]
@@ -552,6 +577,8 @@ def main() -> None:
     ap.add_argument("--label-map", help="JSON 文件：{\"1\":\"C1\",...}，给了就不再推断")
     ap.add_argument("--self-test", action="store_true", help="用合成数据自检，不需要真实数据")
     args = ap.parse_args()
+    if args.stride < 1 or args.context < 0 or args.limit < 0:
+        ap.error("stride 必须为正整数，context 和 limit 不能为负")
 
     if args.self_test:
         self_test(args)
@@ -571,20 +598,25 @@ def main() -> None:
     if args.limit:
         cases = cases[:args.limit]
 
+    # 整批预检必须在异常捕获之外，否则拒绝覆盖会被误写成转换失败并污染旧meta。
+    if len(cases) != len(set(cases)):
+        raise ValueError("病例清单有重复")
+    for case in cases:
+        for target in (args.out / "images" / f"{case}.nii.gz",
+                       args.out / "images" / "annots" / f"{case}.json"):
+            if target.exists():
+                raise FileExistsError(f"已有转换产物，整批停止：{target}；请指定新的 --out")
+
     rows = []
     for i, c in enumerate(cases, 1):
         img_p = next(iter(args.raw.rglob(f"{c}.nii.gz")), None)
         lab_p = next(iter(args.raw.rglob(f"{c}_seg.nii.gz")), None)
         if img_p is None or lab_p is None:
-            print(f"跳过 {c}: 文件不全", file=sys.stderr)
-            continue
+            raise FileNotFoundError(f"{c}: 影像或掩膜不全，停止转换")
         try:
             row = process_case(img_p, lab_p, args.out, args)
-        except Exception as e:                            # 单例失败不影响整批
-            print(f"失败 {c}: {e}", file=sys.stderr)
-            row = {"case": c, "n_slices": 0, "spacing_lr": 0, "n_labeled_slices": 0,
-                   "n_vertebrae": 0, "top_label": "", "bottom_label": "", "categories": "",
-                   "size_ap": 0, "size_si": 0, "window": str(e)[:60]}
+        except Exception as e:
+            raise RuntimeError(f"{c}: 转换失败，已停止；请检查当前新输出目录后再继续") from e
         rows.append(row)
         print(f"[{i}/{len(cases)}] {c} 层={row['n_slices']} 椎体={row['n_vertebrae']} "
               f"{row['top_label']}~{row['bottom_label']}", flush=True)

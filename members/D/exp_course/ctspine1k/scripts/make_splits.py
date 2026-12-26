@@ -13,10 +13,55 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
+import json
 import random
 import re
 from collections import Counter, defaultdict
 from pathlib import Path
+
+REPO_DIR = Path(__file__).resolve().parents[2]
+FROZEN_SPLIT = REPO_DIR / "ctspine1k/dataset/_meta/reported_split.json"
+
+
+def replay_split(manifest: Path, out: Path, meta: Path) -> None:
+    """重放已报告的病例归属；类别元信息变化不会重新抽签。"""
+    value = json.loads(manifest.read_text(encoding="utf-8"))
+    groups = value["groups"]
+    if set(groups) != {"train", "public"}:
+        raise ValueError("固定划分必须同时包含 train 和 public")
+    flat = groups["train"] + groups["public"]
+    if not all(isinstance(n, str) and n and Path(n).name == n for n in flat):
+        raise ValueError("病例名必须是非空的单个文件名")
+    if len(flat) != len(set(flat)) or any(not ns for ns in groups.values()):
+        raise ValueError("固定划分有重复、重叠或空集合")
+    with meta.open(encoding="utf-8") as handle:
+        available = {r["case"] for r in csv.DictReader(handle)}
+    if set(flat) != available:
+        raise ValueError("固定划分与当前 meta 病例集合不同；请检查数据版本")
+    payloads = {}
+    for split, names in groups.items():
+        content = value["split_file_contents"][f"{split}.txt"]
+        if content.splitlines() != names:
+            raise ValueError(f"{split}: 固定清单原文与病例数组不一致")
+        payloads[f"splits/{split}.txt"] = content.encode("utf-8")
+    # 对已有相同文件允许只读复核；任何差异都拒绝覆盖。
+    for name, content in payloads.items():
+        path = out / name
+        if path.exists() and path.read_bytes() != content:
+            raise FileExistsError(f"已有划分不同，拒绝覆盖：{path}")
+        expected = value["split_sha256"][name.split("/")[-1]]
+        if hashlib.sha256(content).hexdigest() != expected:
+            raise ValueError(f"固定划分摘要不一致：{name}")
+    for name, content in payloads.items():
+        path = out / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            with path.open("xb") as handle:
+                handle.write(content)
+    print(json.dumps({"mode": "replay_reported_split", "manifest": str(manifest),
+                      "counts": {s: len(ns) for s, ns in groups.items()},
+                      "note": "病例名互斥；患者身份未独立核验"}, ensure_ascii=False, indent=2))
 
 SEGMENTS = {
     "cervical": {f"C{i}" for i in range(1, 8)},
@@ -61,6 +106,8 @@ def main() -> None:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--meta", required=True, type=Path, help="prepare 阶段产出的 meta.csv")
     ap.add_argument("--out", required=True, type=Path, help="输出 splits 的目录")
+    ap.add_argument("--replay", type=Path, default=None, help="重放指定固定划分；默认使用已报告清单")
+    ap.add_argument("--new-split", action="store_true", help="明确创建新实验划分，必须使用新的输出目录")
     ap.add_argument("--ratio", default="2:1", help="train:public 比例")
     ap.add_argument("--seed", type=int, default=8971)
     ap.add_argument("--patient-regex", default=None)
@@ -68,6 +115,14 @@ def main() -> None:
     ap.add_argument("--src", type=Path, default=None,
                     help="病例→来源表（cases_120_src.tsv）；给了就按「来源+椎段」分层，保证各来源配平")
     args = ap.parse_args()
+
+    if args.replay and args.new_split:
+        ap.error("--replay 与 --new-split 不能同时使用")
+    if not args.new_split:
+        replay_split(args.replay or FROZEN_SPLIT, args.out, args.meta)
+        return
+    if args.out.exists() and any(args.out.iterdir()):
+        raise FileExistsError("创建新划分必须使用空目录，防止旧结果与新清单混用")
 
     src_map = load_source(args.src)
 
@@ -91,8 +146,12 @@ def main() -> None:
         strata["+".join(srcs) + "|" + seg].append(p)
 
     a, b = (int(x) for x in args.ratio.split(":"))
+    if a <= 0 or b <= 0:
+        raise ValueError("划分比例必须为正数")
     total = len(by_patient)
     n_public = args.public_cases or max(1, round(total * b / (a + b)))
+    if not 1 <= n_public < total:
+        raise ValueError("比例须为正数，训练和验证都必须至少有一个患者标识")
 
     rng = random.Random(args.seed)
     train: list[str] = []
@@ -168,6 +227,13 @@ def main() -> None:
     if only_public:
         print("只在验证集出现（训练集没见过）:", ", ".join(only_public))
     print(f"写出 {args.out/'splits'}、split_report.csv、split_cases.csv")
+    provenance = dict(mode="new_split", seed=args.seed, ratio=args.ratio,
+                      requested_public_patients=n_public,
+                      patient_identity_note="默认使用病例名；不能独立证明真实患者唯一性",
+                      meta_sha256=hashlib.sha256(args.meta.read_bytes()).hexdigest(),
+                      source_sha256=hashlib.sha256(args.src.read_bytes()).hexdigest() if args.src else None)
+    (args.out / "split_generation.json").write_text(
+        json.dumps(provenance, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":

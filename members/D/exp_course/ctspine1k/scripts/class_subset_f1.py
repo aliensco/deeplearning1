@@ -40,19 +40,20 @@ def macro_f1(stats, classes):
     return (sum(stats[c]["f1"] for c in present) / len(present) if present else 0.0), present
 
 
-def report(path, missing):
+def report(path, missing, common=None):
     m = json.loads(Path(path).read_text("utf-8"))
     cm = m["confusion_matrix"]
     stats = per_class_f1(cm)
     foreground = CATEGORIES[1:]
     full, full_present = macro_f1(stats, foreground)
-    shared = [c for c in foreground if c not in missing]
+    shared = [c for c in foreground if c not in missing and (common is None or c in common)]
     sub, sub_present = macro_f1(stats, shared)
 
     print(f"\n=== {path} ===")
     print(f"病例 {m.get('cases')} / 节点 {m.get('nodes')} / 前景节点 {m.get('foreground_nodes')}")
     print(f"原口径 Macro-F1（课程原样）      : {full:.6f}   （{len(full_present)} 类参与）")
     print(f"共有类别子集 Macro-F1            : {sub:.6f}   （{len(sub_present)} 类参与）")
+    print("本次子集实际参与类别：" + ", ".join(sub_present))
     print(f"从原口径里剔除的三类，各自 F1   : " + ", ".join(
         f"{c}={stats[c]['f1']:.4f}(支持{stats[c]['support']})" for c in missing))
     print("\n逐类明细（GT 出现过的前景类）：")
@@ -73,8 +74,15 @@ def main():
     ap.add_argument("--classes", nargs="+", default=["L6", "S1", "T13"],
                     help="新数据集缺失、需要从子集口径里剔除的类")
     args = ap.parse_args()
-    for p in args.metrics:
-        report(p, set(args.classes))
+    # 多份结果必须使用支持集合的交集；只排除固定三类并不能保证分母相同。
+    supports = []
+    for path in args.metrics:
+        metrics = json.loads(Path(path).read_text("utf-8"))
+        stats = per_class_f1(metrics["confusion_matrix"])
+        supports.append({c for c in CATEGORIES[1:] if stats[c]["support"] > 0})
+    common = set.intersection(*supports) - set(args.classes)
+    for path in args.metrics:
+        report(path, set(args.classes), common)
 
 
 if __name__ == "__main__":

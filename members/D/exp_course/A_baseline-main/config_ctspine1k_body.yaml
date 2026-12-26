@@ -1,4 +1,4 @@
-# 成员 D（提高题 2）第二个口径：金标改成椎体口径（R=6mm 开运算近似），其余与 config_ctspine1k.yaml 完全相同。
+# 成员 D（提高题 2）plan B：金标改成椎体口径（半径6像素 开运算近似），其余与 config_ctspine1k.yaml 完全相同。
 # 路径都相对本文件（A_baseline-main/）。换实验请改 output_dir，train.py 不允许覆盖已有 last.pt。
 seed: 8971
 device: auto

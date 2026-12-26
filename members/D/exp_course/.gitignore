@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.vscode/
+.venv/
+ctspine1k/dataset/raw/
+ctspine1k/dataset/ct_gnn/images/
+ctspine1k/outputs/
+local_runs/
+reproduction/
+*.log

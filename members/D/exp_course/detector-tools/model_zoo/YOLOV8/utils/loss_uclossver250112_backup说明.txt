@@ -1,0 +1,3 @@
+这是1月12日中午版本的ucloss，对应的是“train2-yolov8l_dataset2_train1_ucloss-1月12日ucloss的跑出来的结果，第0时代就加ucloss-容忍度是100时代”
+
+这个结果，1月12日中午用last（大约87时代）的结果（就是那个“train2-yolov8l_dataset2_train1_ucloss-1月11日ucloss的跑出来的结果，第0时代就加ucloss-容忍度是50时代”，二者其实是一样的，只不过容忍度变了），对比了一下不要ucloss的last结果，发现会比不要ucloss的高一点。

@@ -19,6 +19,7 @@ import sys
 from pathlib import Path
 
 REPO_ID = "alexanderdann/CTSpine1K"     # 官方 README 在 2025-05 指向的这个 HF 镜像库
+REVISION = "9b454add169b94f2c322ad6f08b66823975e8dbd"  # 已下载240份文件的共同版本
 MIRROR = "https://hf-mirror.com"        # 国内镜像，等价于官方站点的文件服务
 
 
@@ -47,6 +48,7 @@ def main() -> None:
     ap.add_argument("--mirror", action="store_true", help="使用 hf-mirror.com 镜像（国内网络）")
     ap.add_argument("--dry-run", action="store_true", help="只打印将要下载的文件模式，不联网")
     ap.add_argument("--workers", type=int, default=4, help="并行下载线程数，网差时调到 1–2")
+    ap.add_argument("--revision", default=REVISION, help="固定原始数据版本，避免未来下载内容漂移")
     args = ap.parse_args()
 
     cases = read_cases(args.cases)
@@ -59,6 +61,7 @@ def main() -> None:
         patterns.append(f"raw_data/labels/**/{c}_seg.nii.gz")
 
     print(f"病例数 {len(cases)}，期望文件数 {len(patterns)}")
+    print(f"数据版本：{args.revision}")
     if args.dry_run:
         for p in patterns[:10]:
             print("  ", p)
@@ -79,6 +82,7 @@ def main() -> None:
     snapshot_download(
         repo_id=REPO_ID,
         repo_type="dataset",
+        revision=args.revision,
         local_dir=str(args.out),
         allow_patterns=patterns,
         max_workers=args.workers,

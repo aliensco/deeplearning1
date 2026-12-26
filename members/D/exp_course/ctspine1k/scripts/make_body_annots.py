@@ -1,4 +1,4 @@
-"""把检测器缓存里的 gold_data 从"整骨外接框"换成"椎体口径"，生成一份新的缓存。
+"""复现整骨框，或生成历史二维开运算近似标签；不代表已验证的椎体标注。
 
 为什么不重跑 YOLO：
   · 影像与检测器候选（detect_data）跟金标定义无关，换口径只需要改 gold_data；
@@ -9,12 +9,10 @@
 实测只有约 1/7 的层能看到椎管孔洞，所以"按椎管切"不可行）。
 
 怎么近似出椎体：
-  椎体是椎骨里唯一"厚实"的部位——前后径 25–35mm，而椎弓根约 6–9mm、椎板 5–7mm、
-  棘突更薄。用半径 R 的圆盘对每层掩膜做**形态学开运算**（先腐蚀再膨胀）：
-  凡是装不下半径 R 圆盘的细结构（椎弓根、椎板、棘突、横突尖）都会被削掉，
-  而椎体因为足够厚能保留下来（平坦边界不缩，只有尖角被磨圆）。
-  再取最大连通域、求外接矩形，即该层"椎体口径"的框。
-  R=6mm 是主口径（比椎弓根/椎板厚，又不会让病例整例为空）；R=5/7/8mm 作为敏感性对照。
+  开运算按局部厚度筛选区域，不识别解剖结构或椎骨完整性。
+  最大连通域也未必是椎体。历史 R=6 方案删除了部分整节标签，因此输出前必须
+  明确确认近似性质；若有整节标签消失，还需另行允许，并写出逐节变更记录。
+  R 的单位为像素；当前层内间距约为1毫米，不能把它称为精确的毫米半径。
 
 用法：
   python ctspine1k/scripts/make_body_annots.py --mode whole --limit 5 --check   # 验证能零误差复现原框
@@ -24,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -36,9 +35,10 @@ sys.path.insert(0, str(Path(__file__).parent))
 from prepare_ctspine1k import (ORDER, hull_6points, pir_grid,  # noqa: E402
                                read_slab, resample_sagittal)
 
-RAW = Path("ctspine1k/dataset/raw/raw_data")
-ANNOTS = Path("ctspine1k/dataset/ct_gnn/images/annots")
-CACHE = Path("ctspine1k/outputs/yolo_cache_ctspine1k.json.gz")
+REPO_DIR = Path(__file__).resolve().parents[2]
+RAW = REPO_DIR / "ctspine1k/dataset/raw/raw_data"
+ANNOTS = REPO_DIR / "ctspine1k/dataset/ct_gnn/images/annots"
+CACHE = REPO_DIR / "ctspine1k/outputs/yolo_cache_ctspine1k.json.gz"
 MIN_PX = 30
 
 
@@ -66,8 +66,10 @@ def load_case_lab(case: str):
     lo_i, hi_i = prov["lr_window"]
     x0, x1 = prov["lr_native_window"]
     id2cat = {int(k): v for k, v in prov["label_map"].items()}
-    lr_sp = float(ann["anisotropy_sampling"]["native_lr_spacing"]) * int(
-        ann["anisotropy_sampling"]["stride"])
+    sampling = ann["anisotropy_sampling"]
+    # 新转换写精确请求间距；旧产物保留历史四位小数重建规则，避免悄然改变旧标签。
+    lr_sp = float(sampling.get("requested_lr_spacing",
+                              float(sampling["native_lr_spacing"]) * int(sampling["stride"])))
 
     lab_path = None
     for src_dir in (RAW / "labels").iterdir():
@@ -119,51 +121,93 @@ def gold_for_case(case: str, mode: str, radius: int) -> dict:
     return gold
 
 
+def compare_gold(old: dict, new: dict) -> dict:
+    """双向比较键集合及坐标；仅最大偏差为零并不能排除缺失标签。"""
+    def flatten(gold):
+        result = {}
+        for key, rows in gold.items():
+            for row in rows:
+                index = (key, row["category"])
+                if index in result:
+                    raise ValueError(f"同层同类标注重复：{index}")
+                result[index] = np.asarray(row["bbox"], dtype=float)
+        return result
+
+    left, right = flatten(old), flatten(new)
+    shared = left.keys() & right.keys()
+    max_difference = max((float(np.abs(left[k] - right[k]).max()) for k in shared), default=0.0)
+    old_categories = {c for _, c in left}
+    new_categories = {c for _, c in right}
+    return dict(missing=sorted(left.keys() - right.keys()), added=sorted(right.keys() - left.keys()),
+                max_bbox_difference_px=max_difference,
+                removed_vertebrae=sorted(old_categories - new_categories),
+                added_vertebrae=sorted(new_categories - old_categories),
+                old_boxes=len(left), new_boxes=len(right))
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--mode", choices=["whole", "body"], default="body")
-    ap.add_argument("--radius", type=int, default=6, help="开运算圆盘半径（像素≈毫米），默认 6 即已入库的主口径")
+    ap.add_argument("--radius", type=int, default=6, help="二维结构元素半径，单位为像素")
     ap.add_argument("--cache", type=Path, default=CACHE)
-    ap.add_argument("--out", type=Path, default=None)
-    ap.add_argument("--limit", type=int, default=0, help="只处理前 N 例，用于核对")
-    ap.add_argument("--check", action="store_true", help="与缓存里的金标逐框比对（whole 模式下应完全一致）")
+    ap.add_argument("--out", type=Path, help="写出时必须指定新的缓存路径；已有文件不覆盖")
+    ap.add_argument("--limit", type=int, default=0, help="只可与 --check 同用，避免输出混合标签缓存")
+    ap.add_argument("--check", action="store_true", help="与现有缓存双向逐框核对，差异时返回非零状态")
+    ap.add_argument("--accept-approximation", action="store_true",
+                    help="确认 body 只是历史开运算近似，不能解释为经过验证的解剖标签")
+    ap.add_argument("--allow-entire-vertebra-removal", action="store_true",
+                    help="明确允许输出整节标签消失的探索缓存；删除名单仍写入变更记录")
     args = ap.parse_args()
+    if args.radius < 1 or args.limit < 0:
+        ap.error("radius 必须为正整数，limit 不能为负")
+    if args.limit and not args.check:
+        ap.error("--limit 只用于 --check；写缓存必须处理全部病例")
+    if not args.check:
+        if args.out is None:
+            ap.error("请用 --out 指定新的输出缓存，避免覆盖历史实验")
+        if args.mode == "body" and not args.accept_approximation:
+            ap.error("body 是未验证的开运算近似；探索使用需显式 --accept-approximation")
+        if args.out.exists() or args.out.with_name(args.out.name + ".changes.json").exists():
+            raise FileExistsError("缓存或变更记录已存在，请指定全新的输出名称")
 
     cache = json.loads(gzip.decompress(args.cache.read_bytes()))
-    names = list(cache)
-    if args.limit:
-        names = names[:args.limit]
-    print(f"[{args.mode} r={args.radius}] 病例 {len(names)} 例")
-
-    worst = 0.0
-    for n in names:
-        case = n.removesuffix(".nii.gz")
-        gold = gold_for_case(case, args.mode, args.radius)
-        if args.check:
-            old = cache[n].get("gold_data", {})
-            maxd = 0.0
-            miss = 0
-            for k, rows in old.items():
-                bycat = {r["category"]: r for r in gold.get(k, [])}
-                for r in rows:
-                    nr = bycat.get(r["category"])
-                    if nr is None:
-                        miss += 1
-                        continue
-                    maxd = max(maxd, float(np.max(np.abs(np.array(r["bbox"]) - np.array(nr["bbox"])))))
-            worst = max(worst, maxd)
-            print(f"  {case}: 逐框最大偏差 {maxd:.1f}px, 缺失 {miss}")
-        else:
-            cache[n]["gold_data"] = gold
-
+    names = list(cache)[:args.limit or None]
+    print(f"[{args.mode} radius_px={args.radius}] 病例 {len(names)} 例", flush=True)
+    changes = {}
+    failures = []
+    for name in names:
+        gold = gold_for_case(name.removesuffix(".nii.gz"), args.mode, args.radius)
+        change = compare_gold(cache[name].get("gold_data", {}), gold)
+        changes[name] = change
+        if change["missing"] or change["added"] or change["max_bbox_difference_px"] > 1e-6:
+            failures.append(name)
+        print(f"{name}: 原框={change['old_boxes']} 新框={change['new_boxes']} "
+              f"整节消失={change['removed_vertebrae']} 最大共同框偏差={change['max_bbox_difference_px']:.6g}px",
+              flush=True)
+        if not args.check:
+            cache[name]["gold_data"] = gold
     if args.check:
-        print(f"全部病例逐框最大偏差 = {worst:.1f}px")
+        if failures:
+            raise SystemExit(f"核对未通过：{len(failures)} 例存在框集合或坐标差异")
+        print("全部所选病例框集合与坐标核对通过")
         return
 
-    default_name = f"yolo_cache_ctspine1k_body{'' if args.radius == 6 else f'_r{args.radius}'}.json.gz"
-    out = args.out or args.cache.with_name(default_name)
-    out.write_bytes(gzip.compress(json.dumps(cache, separators=(",", ":")).encode(), mtime=0))
-    print("写出", out, f"{out.stat().st_size/1e6:.1f} MB")
+    removed = {n: c["removed_vertebrae"] for n, c in changes.items() if c["removed_vertebrae"]}
+    if removed and not args.allow_entire_vertebra_removal:
+        raise SystemExit("未写出缓存：出现整节标签消失。请先核验，探索性输出需显式 "
+                         f"--allow-entire-vertebra-removal。删除名单：{removed}")
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    with args.out.open("xb") as handle:
+        handle.write(gzip.compress(json.dumps(cache, separators=(",", ":")).encode(), mtime=0))
+    provenance = dict(mode=args.mode, radius_px=args.radius, min_area_px=MIN_PX,
+                      anatomical_validity="not_validated" if args.mode == "body" else "whole_mask_boxes",
+                      complete_removals_are_not_completeness_decisions=True,
+                      source_cache=str(args.cache.resolve()),
+                      source_sha256=hashlib.sha256(args.cache.read_bytes()).hexdigest(),
+                      output_sha256=hashlib.sha256(args.out.read_bytes()).hexdigest(), changes=changes)
+    args.out.with_name(args.out.name + ".changes.json").write_text(
+        json.dumps(provenance, ensure_ascii=False, indent=2), encoding="utf-8")
+    print("写出", args.out)
 
 
 if __name__ == "__main__":

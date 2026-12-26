@@ -1,0 +1,2 @@
+-r detector-tools/requirements.txt
+huggingface_hub==2.8.0
